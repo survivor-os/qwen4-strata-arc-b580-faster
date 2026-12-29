@@ -1,0 +1,359 @@
+From b8f499dd42ac4e32611b5688357725ccd4f8328c Mon Sep 17 00:00:00 2001
+From: survivor-os <235348270+survivor-os@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:50:33 +0500
+Subject: [PATCH 3/5] cpu: AVX-VNNI rows for Q4_K / Q5_K / Q6_K experts
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../include/strata/kernels/cpu/kq_avxvnni.hpp |  10 +
+ engine/src/kernels/cpu/kq_avxvnni.cpp         | 269 ++++++++++++++++++
+ engine/src/kernels/cpu/native_expert.cpp      |  12 +
+ engine/sycl/CMakeLists.txt                    |   2 +-
+ 4 files changed, 292 insertions(+), 1 deletion(-)
+ create mode 100644 engine/include/strata/kernels/cpu/kq_avxvnni.hpp
+ create mode 100644 engine/src/kernels/cpu/kq_avxvnni.cpp
+
+diff --git a/engine/include/strata/kernels/cpu/kq_avxvnni.hpp b/engine/include/strata/kernels/cpu/kq_avxvnni.hpp
+new file mode 100644
+index 000000000..6fe34e34b
+--- /dev/null
++++ b/engine/include/strata/kernels/cpu/kq_avxvnni.hpp
+@@ -0,0 +1,10 @@
++// strata/kernels/cpu/kq_avxvnni.hpp - Q4_K / Q5_K / Q6_K expert rows on AVX-VNNI (see kq_avxvnni.cpp).  Same bits as the one-row Avx2 dots.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++namespace strata::kernels::cpu {
++bool kqvnni_ok();                       // this CPU has AVX-VNNI and STRATA_NO_KQVNNI is not set
++bool kqvnni_fits(int type, int n);      // ggml type 12 / 13 / 14 and a row length it handles
++void kqvnni_gu_rows(int type, const uint8_t* blob, size_t row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1);
++void kqvnni_rows(int type, const uint8_t* w, size_t row, int n, const void* const* act, int nt, float* const* out, int r0, int r1);
++}
+diff --git a/engine/src/kernels/cpu/kq_avxvnni.cpp b/engine/src/kernels/cpu/kq_avxvnni.cpp
+new file mode 100644
+index 000000000..78cdcdf17
+--- /dev/null
++++ b/engine/src/kernels/cpu/kq_avxvnni.cpp
+@@ -0,0 +1,269 @@
++// src/kernels/cpu/kq_avxvnni.cpp - Q4_K / Q5_K / Q6_K expert rows for CPUs with AVX-VNNI and no AVX-512 (Intel 12th-14th gen, Core Ultra).
++//
++// The same bits as the quant layer's one-row Avx2 dots (src/quant/x86/dot_avx2.cpp): the integer part of a block is exact in 8 int32 lanes, the
++// float part is one fma per block in block order and the same lane tree.  What differs is the work around it:
++//   * vpdpwssd (VEX, 256-bit) multiplies by the sub-block scale and adds to the lanes in one instruction instead of vpmaddwd + vpaddd;
++//   * a weight block is decoded once for all the tokens of the group (1..4 tokens per tile);
++//   * the activation's bsums are folded once per call, not once per row.
++// STRATA_NO_KQVNNI=1 keeps the previous rows; STRATA_KQVNNI_PF=BYTES sets how far ahead the weights are requested.
++#include "strata/kernels/cpu/kq_avxvnni.hpp"
++
++#include <immintrin.h>
++
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#if defined(_MSC_VER)
++#include <intrin.h>
++#else
++#include <cpuid.h>
++#endif
++
++#define KV_FN __attribute__((target("avx2,fma,f16c,avxvnni")))
++#define KV_IN __attribute__((target("avx2,fma,f16c,avxvnni"), always_inline)) inline
++
++namespace strata::kernels::cpu {
++namespace {
++
++constexpr int kMaxNb = 32, kTile = 4;   // 32 blocks of 256 = rows up to 8192 wide
++constexpr size_t kActB = 292;
++
++inline uint32_t ld32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
++KV_IN float hf(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(v))); }
++KV_IN __m256i lu(const void* p) { return _mm256_loadu_si256((const __m256i*) p); }
++KV_IN float tree8(__m256 v) {
++    const __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
++    const __m128 b = _mm_add_ps(a, _mm_movehl_ps(a, a));
++    return _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps(b, b, 1)));
++}
++KV_IN float tree4_even(__m256 v) {
++    const __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
++    return _mm_cvtss_f32(_mm_add_ss(a, _mm_movehl_ps(a, a)));
++}
++
++// one token's activation row, prepared once per call
++struct Act {
++    const uint8_t* y;                       // Q8_K blocks: float d, int8 qs[256], int16 bsums[16]
++    alignas(32) int32_t b[kMaxNb][8];       // bsums[2j] + bsums[2j+1] as int16 in the low half (the high half is multiplied by 0)
++};
++KV_IN void prep(Act& a, const void* act, int nb) {
++    a.y = (const uint8_t*) act;
++    for (int i = 0; i < nb; ++i) {
++        const __m256i s = lu(a.y + (size_t) i * kActB + 260);
++        _mm256_store_si256((__m256i*) a.b[i], _mm256_add_epi16(s, _mm256_srli_epi32(s, 16)));
++    }
++}
++
++// the eight scales as (s, s) int16 pairs in memory, the eight mins as int32
++KV_IN __m256i scales_mins(const uint8_t* s12, uint32_t sc[8]) {
++    const uint32_t u0 = ld32(s12), u1 = ld32(s12 + 4), u2 = ld32(s12 + 8);
++    const uint64_t s = (u0 & 0x3f3f3f3fu) | ((uint64_t) ((u2 & 0x0f0f0f0fu) | (((u0 >> 6) & 0x03030303u) << 4)) << 32);
++    const uint64_t m = (u1 & 0x3f3f3f3fu) | ((uint64_t) (((u2 >> 4) & 0x0f0f0f0fu) | (((u1 >> 6) & 0x03030303u) << 4)) << 32);
++    const __m256i d = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) s));
++    _mm256_store_si256((__m256i*) sc, _mm256_or_si256(d, _mm256_slli_epi32(d, 16)));
++    return _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) m));
++}
++KV_IN __m256i step(__m256i s, __m256i w, const uint8_t* a, __m256i sc) { return _mm256_dpwssd_avx_epi32(s, _mm256_maddubs_epi16(w, lu(a)), sc); }
++KV_IN void ahead(const uint8_t* p, size_t pf) {
++    _mm_prefetch((const char*) p + pf, _MM_HINT_T0);
++    _mm_prefetch((const char*) p + pf + 64, _MM_HINT_T0);
++    _mm_prefetch((const char*) p + pf + 128, _MM_HINT_T0);
++}
++
++template <int J> KV_IN __m256i bit5(__m256i qh) {
++    if constexpr (J <= 4) return _mm256_and_si256(_mm256_slli_epi16(qh, 4 - J), _mm256_set1_epi8(0x10));
++    else return _mm256_and_si256(_mm256_srli_epi16(qh, J - 4), _mm256_set1_epi8(0x10));
++}
++template <bool Five, int G, int N>
++KV_IN void pair45(const uint8_t* q, __m256i qh, const uint32_t* sc, const uint8_t* const* a, __m256i* s0, __m256i* s1) {
++    const __m256i low = _mm256_set1_epi8(15), v = lu(q + 32 * G);
++    __m256i lo = _mm256_and_si256(v, low), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low);
++    if constexpr (Five) { lo = _mm256_or_si256(lo, bit5<2 * G>(qh)); hi = _mm256_or_si256(hi, bit5<2 * G + 1>(qh)); }
++    const __m256i c0 = _mm256_set1_epi32((int) sc[2 * G]), c1 = _mm256_set1_epi32((int) sc[2 * G + 1]);
++#pragma unroll
++    for (int t = 0; t < N; ++t) { s0[t] = step(s0[t], lo, a[t] + 64 * G, c0); s1[t] = step(s1[t], hi, a[t] + 64 * G + 32, c1); }
++}
++
++template <bool Five, int N>
++KV_IN void dot45(const uint8_t* x, int nb, const Act* const* act, size_t pf, float* out) {
++    constexpr size_t B = Five ? 176 : 144;
++    __m256 acc[N], am[N];
++    float fm[N];
++#pragma unroll
++    for (int t = 0; t < N; ++t) { acc[t] = am[t] = _mm256_setzero_ps(); fm[t] = 0.f; }
++    for (int i = 0; i < nb; ++i, x += B) {
++        ahead(x, pf);
++        alignas(32) uint32_t sc[8];
++        const __m256i m = scales_mins(x + 4, sc);
++        const uint8_t* a[N];
++        __m256i s0[N], s1[N];
++#pragma unroll
++        for (int t = 0; t < N; ++t) { a[t] = act[t]->y + (size_t) i * kActB + 4; s0[t] = s1[t] = _mm256_setzero_si256(); }
++        const __m256i qh = Five ? lu(x + 16) : _mm256_setzero_si256();
++        const uint8_t* q = x + (Five ? 48 : 16);
++        pair45<Five, 0, N>(q, qh, sc, a, s0, s1);
++        pair45<Five, 1, N>(q, qh, sc, a, s0, s1);
++        pair45<Five, 2, N>(q, qh, sc, a, s0, s1);
++        pair45<Five, 3, N>(q, qh, sc, a, s0, s1);
++        const float d = hf(x), dm = hf(x + 2);
++#pragma unroll
++        for (int t = 0; t < N; ++t) {
++            float da;
++            std::memcpy(&da, a[t] - 4, 4);
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * da), _mm256_cvtepi32_ps(_mm256_add_epi32(s0[t], s1[t])), acc[t]);
++            const __m256i p = _mm256_madd_epi16(_mm256_load_si256((const __m256i*) act[t]->b[i]), m);
++            if constexpr (Five) {
++                const __m128i v4 = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
++                const __m128i v2 = _mm_add_epi32(v4, _mm_shuffle_epi32(v4, 0x4e));
++                const int tot = _mm_cvtsi128_si32(_mm_add_epi32(v2, _mm_shuffle_epi32(v2, 0xb1)));
++                fm[t] = __builtin_fmaf(dm * da, (float) tot, fm[t]);
++            } else {
++                am[t] = _mm256_fmadd_ps(_mm256_set1_ps(dm * da), _mm256_cvtepi32_ps(_mm256_add_epi32(p, _mm256_srli_epi64(p, 32))), am[t]);
++            }
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < N; ++t) out[t] = tree8(acc[t]) - (Five ? fm[t] : tree4_even(am[t]));
++}
++
++template <int N>
++KV_IN void dot6(const uint8_t* x, int nb, const Act* const* act, size_t pf, float* out) {
++    const __m256i low = _mm256_set1_epi8(15), hm = _mm256_set1_epi8(0x30);
++    __m256 acc[N];
++#pragma unroll
++    for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
++    for (int i = 0; i < nb; ++i, x += 210) {
++        ahead(x, pf);
++        _mm_prefetch((const char*) x + pf + 192, _MM_HINT_T0);
++        const __m256i sc = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) (x + 192)));
++        // scale pair k: scale 2k in the low half, 2k + 1 in the high half
++        const __m256i lo4 = _mm256_permute2x128_si256(sc, sc, 0x00), hi4 = _mm256_permute2x128_si256(sc, sc, 0x11);
++        const __m256i pk[4] = {
++            _mm256_setr_epi8(0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1, 2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3),
++            _mm256_setr_epi8(4,5,4,5,4,5,4,5,4,5,4,5,4,5,4,5, 6,7,6,7,6,7,6,7,6,7,6,7,6,7,6,7),
++            _mm256_setr_epi8(8,9,8,9,8,9,8,9,8,9,8,9,8,9,8,9, 10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11),
++            _mm256_setr_epi8(12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13, 14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15)};
++        __m256i s0[N], s1[N];
++        const uint8_t* a[N];
++#pragma unroll
++        for (int t = 0; t < N; ++t) { a[t] = act[t]->y + (size_t) i * kActB + 4; s0[t] = s1[t] = _mm256_setzero_si256(); }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const __m256i u = lu(x + 64 * h), v = lu(x + 64 * h + 32), b = lu(x + 128 + 32 * h), S = h ? hi4 : lo4;
++            const __m256i q0 = _mm256_or_si256(_mm256_and_si256(u, low), _mm256_and_si256(_mm256_slli_epi16(b, 4), hm));
++            const __m256i q1 = _mm256_or_si256(_mm256_and_si256(v, low), _mm256_and_si256(_mm256_slli_epi16(b, 2), hm));
++            const __m256i q2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(u, 4), low), _mm256_and_si256(b, hm));
++            const __m256i q3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 4), low), _mm256_and_si256(_mm256_srli_epi16(b, 2), hm));
++            const __m256i c0 = _mm256_shuffle_epi8(S, pk[0]), c1 = _mm256_shuffle_epi8(S, pk[1]);
++            const __m256i c2 = _mm256_shuffle_epi8(S, pk[2]), c3 = _mm256_shuffle_epi8(S, pk[3]);
++#pragma unroll
++            for (int t = 0; t < N; ++t) {
++                const uint8_t* y = a[t] + 128 * h;
++                s0[t] = step(step(s0[t], q0, y, c0), q2, y + 64, c2);
++                s1[t] = step(step(s1[t], q1, y + 32, c1), q3, y + 96, c3);
++            }
++        }
++        const float d = hf(x + 208);
++#pragma unroll
++        for (int t = 0; t < N; ++t) {
++            float da;
++            std::memcpy(&da, a[t] - 4, 4);
++            const __m256i bias = _mm256_madd_epi16(lu(a[t] + 256), sc);
++            const __m256i L = _mm256_sub_epi32(_mm256_add_epi32(s0[t], s1[t]), _mm256_slli_epi32(bias, 5));
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * da), _mm256_cvtepi32_ps(L), acc[t]);
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < N; ++t) out[t] = tree8(acc[t]);
++}
++
++template <int Type, int N>
++KV_IN void dot(const uint8_t* x, int nb, const Act* const* a, size_t pf, float* out) {
++    if constexpr (Type == 14) dot6<N>(x, nb, a, pf, out);
++    else dot45<Type == 13, N>(x, nb, a, pf, out);
++}
++
++size_t pf_bytes() {
++    static const size_t v = [] { const char* e = std::getenv("STRATA_KQVNNI_PF"); const int n = e ? std::atoi(e) : 0; return (size_t) (n > 0 ? n : 1024); }();
++    return v;
++}
++
++template <int Type, int N>
++KV_FN void gu(const uint8_t* g, const uint8_t* u, size_t rb, int nb, const Act* const* a, float* const* ff, int r0, int r1) {
++    const size_t pf = pf_bytes();
++    for (int r = r0; r < r1; ++r) {
++        float gv[N], uv[N];
++        dot<Type, N>(g + (size_t) r * rb, nb, a, pf, gv);
++        dot<Type, N>(u + (size_t) r * rb, nb, a, pf, uv);
++        for (int t = 0; t < N; ++t) ff[t][r] = (gv[t] / (1.f + std::exp(-gv[t]))) * uv[t];
++    }
++}
++template <int Type, int N>
++KV_FN void down(const uint8_t* w, size_t rb, int nb, const Act* const* a, float* const* out, int r0, int r1) {
++    const size_t pf = pf_bytes();
++    for (int r = r0; r < r1; ++r) {
++        float v[N];
++        dot<Type, N>(w + (size_t) r * rb, nb, a, pf, v);
++        for (int t = 0; t < N; ++t) out[t][r] = v[t];
++    }
++}
++template <int Type>
++void gu_n(int k, const uint8_t* g, const uint8_t* u, size_t rb, int nb, const Act* const* a, float* const* ff, int r0, int r1) {
++    if (k == 1) gu<Type, 1>(g, u, rb, nb, a, ff, r0, r1);
++    else if (k == 2) gu<Type, 2>(g, u, rb, nb, a, ff, r0, r1);
++    else if (k == 3) gu<Type, 3>(g, u, rb, nb, a, ff, r0, r1);
++    else gu<Type, 4>(g, u, rb, nb, a, ff, r0, r1);
++}
++template <int Type>
++void down_n(int k, const uint8_t* w, size_t rb, int nb, const Act* const* a, float* const* out, int r0, int r1) {
++    if (k == 1) down<Type, 1>(w, rb, nb, a, out, r0, r1);
++    else if (k == 2) down<Type, 2>(w, rb, nb, a, out, r0, r1);
++    else if (k == 3) down<Type, 3>(w, rb, nb, a, out, r0, r1);
++    else down<Type, 4>(w, rb, nb, a, out, r0, r1);
++}
++KV_FN void prep_all(Act* a, const void* const* act, int k, int nb) { for (int t = 0; t < k; ++t) prep(a[t], act[t], nb); }
++
++}  // namespace
++
++bool kqvnni_ok() {
++    static const bool ok = [] {
++        const char* off = std::getenv("STRATA_NO_KQVNNI");
++        if (off && off[0] && off[0] != '0') return false;
++        unsigned r[4] = {0, 0, 0, 0};
++#if defined(_MSC_VER)
++        __cpuidex((int*) r, 7, 1);
++#else
++        if (!__get_cpuid_count(7, 1, &r[0], &r[1], &r[2], &r[3])) return false;
++#endif
++        return ((r[0] >> 4) & 1u) != 0;
++    }();
++    return ok;
++}
++bool kqvnni_fits(int type, int n) { return type >= 12 && type <= 14 && n % 256 == 0 && n / 256 <= kMaxNb; }
++
++void kqvnni_gu_rows(int type, const uint8_t* blob, size_t row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1) {
++    const int nb = n / 256;
++    Act a[kTile];
++    for (int t0 = 0; t0 < nt; t0 += kTile) {
++        const int k = nt - t0 < kTile ? nt - t0 : kTile;
++        prep_all(a, act + t0, k, nb);
++        const Act* p[kTile] = {a, a + 1, a + 2, a + 3};
++        if (type == 12) gu_n<12>(k, blob, blob + up_off, row, nb, p, ff + t0, r0, r1);
++        else if (type == 13) gu_n<13>(k, blob, blob + up_off, row, nb, p, ff + t0, r0, r1);
++        else gu_n<14>(k, blob, blob + up_off, row, nb, p, ff + t0, r0, r1);
++    }
++}
++void kqvnni_rows(int type, const uint8_t* w, size_t row, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
++    const int nb = n / 256;
++    Act a[kTile];
++    for (int t0 = 0; t0 < nt; t0 += kTile) {
++        const int k = nt - t0 < kTile ? nt - t0 : kTile;
++        prep_all(a, act + t0, k, nb);
++        const Act* p[kTile] = {a, a + 1, a + 2, a + 3};
++        if (type == 12) down_n<12>(k, w, row, nb, p, out + t0, r0, r1);
++        else if (type == 13) down_n<13>(k, w, row, nb, p, out + t0, r0, r1);
++        else down_n<14>(k, w, row, nb, p, out + t0, r0, r1);
++    }
++}
++
++}  // namespace strata::kernels::cpu
+diff --git a/engine/src/kernels/cpu/native_expert.cpp b/engine/src/kernels/cpu/native_expert.cpp
+index 9714add76..47a38f2ad 100644
+--- a/engine/src/kernels/cpu/native_expert.cpp
++++ b/engine/src/kernels/cpu/native_expert.cpp
+@@ -10,6 +10,7 @@
+ #include "strata/kernels/cpu/iq_avx1.hpp"
+ #include "strata/kernels/cpu/kq_avx2.hpp"
+ #include "strata/kernels/cpu/kq_avx512.hpp"
++#include "strata/kernels/cpu/kq_avxvnni.hpp"
+ #include "strata/kernels/cpu/nvfp4_avx2.hpp"
+ #include "strata/kernels/cpu/nvfp4_avx512.hpp"
+ #include "strata/kernels/cpu/expert_layout.hpp"
+@@ -765,6 +766,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
+             return;
+         }
+     }
++    // Q4_K / Q5_K / Q6_K on AVX-VNNI: the bits of the one-row Avx2 dots at any group size
++    if (kqvnni_fits(f.gu_type, (int) f.n_embd) && cpu_avx2_ok() && !cpu_avx512_ok() && f.tail_off == 0 && kqvnni_ok() &&
++        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
++        kqvnni_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
++        return;
++    }
+     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
+     const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;
+     // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
+@@ -934,6 +941,11 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void*
+         return;
+     }
+ #endif
++    if (kqvnni_fits(f.d_type, (int) f.n_ff) && cpu_avx2_ok() && !cpu_avx512_ok() && f.tail_off == 0 && kqvnni_ok() &&
++        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {   // see native_gu_rows_impl
++        kqvnni_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
++        return;
++    }
+     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
+     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
+     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
+diff --git a/engine/sycl/CMakeLists.txt b/engine/sycl/CMakeLists.txt
+index 050fd4fbe..267816261 100644
+--- a/engine/sycl/CMakeLists.txt
++++ b/engine/sycl/CMakeLists.txt
+@@ -287,7 +287,7 @@ if(STRATA_NATIVE_EXPERTS)
+     message(STATUS "Strata SYCL: no ggml in this build (own CPU pool, parity tests off)")
+   endif()
+   strata_resolve(_cpu_native src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
+-                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp   # 0.1.31: the Q4_K/Q5_K/Q5_1/Q8_0 expert rows
++                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avxvnni.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp   # 0.1.31: the Q4_K/Q5_K/Q5_1/Q8_0 expert rows
+                              src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp   # 0.1.42: AVX1 (no AVX2) Q2_0 / i-quant rows
+                              src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp   # NVFP4 expert rows (native_expert.cpp calls them)
+                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)   # Gyro trellis CPU rows (native_expert.cpp calls them; the SYCL GPU path does not run these types)
+-- 
+2.56.0.windows.4
+

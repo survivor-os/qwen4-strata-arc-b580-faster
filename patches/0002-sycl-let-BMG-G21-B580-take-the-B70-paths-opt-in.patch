@@ -1,0 +1,29 @@
+From 05e6e4278daadcf1537717fea9cbacfaa35e18a3 Mon Sep 17 00:00:00 2001
+From: survivor-os <235348270+survivor-os@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:58:47 +0500
+Subject: [PATCH 2/5] sycl: STRATA_KQP_B70_FORCE_G21=1 lets BMG-G21 (Arc B580) take the B70 paths
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ engine/sycl/include/strata/kqp_b70.hpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/engine/sycl/include/strata/kqp_b70.hpp b/engine/sycl/include/strata/kqp_b70.hpp
+index 62298ebda..5fc1faad4 100644
+--- a/engine/sycl/include/strata/kqp_b70.hpp
++++ b/engine/sycl/include/strata/kqp_b70.hpp
+@@ -53,8 +53,10 @@ inline bool device_matches(const sycl::device& d) {
+     try {
+         if (d.get_info<sycl::info::device::vendor_id>() != 0x8086u) return false;
+         if (strata::intel_gpu_gen(d) != strata::IntelGpuGen::Battlemage) return false;
+-        if (strata::intel_gpu_bmg_g21(d)) return false;
+         if (strata::intel_gpu_xe3(d)) return false;
++        // Local test switch (off by default): let a smaller Battlemage card (BMG-G21, e.g. Arc B580 12 GB) take these paths too.
++        if (env_flag("STRATA_KQP_B70_FORCE_G21") && strata::intel_gpu_bmg_g21(d)) return true;
++        if (strata::intel_gpu_bmg_g21(d)) return false;
+         const uint64_t vram = d.get_info<sycl::info::device::global_mem_size>();
+         constexpr uint64_t kMinVramBytes = 28ULL << 30;  // Arc Pro B70 32 GB (~31.2 GiB usable)
+         if (vram < kMinVramBytes) return false;
+-- 
+2.56.0.windows.4
+

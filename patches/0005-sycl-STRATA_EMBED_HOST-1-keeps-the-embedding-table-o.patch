@@ -1,0 +1,29 @@
+From 971761c0b098cd4208aaac52413264e72fbf9b80 Mon Sep 17 00:00:00 2001
+From: survivor-os <235348270+survivor-os@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:32:07 +0500
+Subject: [PATCH 5/5] sycl: STRATA_EMBED_HOST=1 keeps the embedding table out
+ of VRAM
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ engine/sycl/src/core/native_head.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/engine/sycl/src/core/native_head.cpp b/engine/sycl/src/core/native_head.cpp
+index 3ee1b26b4..c57407e28 100644
+--- a/engine/sycl/src/core/native_head.cpp
++++ b/engine/sycl/src/core/native_head.cpp
+@@ -209,7 +209,9 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
+         check the migrated code.
+         */
+         size_t free_b = 0, total_b = 0;
+-        const bool want_vram = strata::core::kCompiledGeometry.n_embd != 2560 &&
++        // STRATA_EMBED_HOST=1: keep the table in mapped host memory (a window gathers a few rows of it) and leave its VRAM to the expert cache
++        const char* embed_host = std::getenv("STRATA_EMBED_HOST");
++        const bool want_vram = !(embed_host != nullptr && embed_host[0] == '1') && strata::core::kCompiledGeometry.n_embd != 2560 &&
+             (dpct::get_current_device().get_memory_info(free_b, total_b), free_b > bytes_ + (4ULL << 30));
+         if (want_vram || DPCT_CHECK_ERROR(host_ = (void *)sycl::malloc_host(
+                                  bytes_, dpct::get_in_order_queue())) != 0) {
+-- 
+2.56.0.windows.4
+
